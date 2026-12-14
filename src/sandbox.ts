@@ -39,6 +39,25 @@ interface SandboxPolicyLike {
   resolve(request?: { session?: unknown }): SandboxExecutionPolicy;
 }
 
+/**
+ * The `ctx.fs` members that only newer DSH lines declare.
+ *
+ * `deleteFile` arrived with `apply_patch` in 0.2.2-alpha.3, and the dev
+ * dependencies this plugin compiles against are older than that — so a direct
+ * `ctx.fs.deleteFile` call does not typecheck here even though every deployment
+ * that reaches it has the member. Declaring the shape structurally keeps the
+ * new-version surface in ONE place instead of spreading casts through the tool,
+ * and {@link removeFile} proves the member at runtime before calling it.
+ */
+interface DeletableFileSystem {
+  deleteFile(
+    target: FsTarget,
+    expected?: { version: FsVersion },
+    signal?: AbortSignal,
+    sandboxPolicy?: SandboxExecutionPolicy,
+  ): Promise<{ before?: string | null }>;
+}
+
 /** The approval service shape `approveEscalation` consumes. */
 interface ApprovalLike {
   request(req: {
@@ -273,6 +292,39 @@ export class EncodingSandbox {
   }
 
   /**
+   * Take the deletion guard, which additionally refuses a file never read.
+   *
+   * `fs/delete-intent` is newer than `fs/edit-intent`, and the dev dependencies
+   * this plugin compiles against do not declare it. It is dispatched by name
+   * through a structural cast for that reason, and falls back to
+   * `fs/edit-intent` when nothing answers: a composition that mounts an older
+   * observation policy still gets the read-before-remove refusal, because the
+   * question "was this file observed?" is the same one for both mutations. A
+   * bare provider answers `undefined` to both, exactly as the built-in sees it,
+   * so nothing is invented where there is no policy.
+   *
+   * @param target - the target about to be removed.
+   * @param exec - the calling execution.
+   * @returns the version the removal must match, or `undefined` when no policy listens.
+   * @throws {FsError} `FS_NOT_OBSERVED` when the file was never read this session.
+   */
+  async takeDeleteIntent(
+    target: FsTarget,
+    exec: ToolExecution,
+  ): Promise<{ version: FsVersion } | undefined> {
+    const dispatcher = this.ctx as unknown as {
+      waterfall(
+        name: string,
+        target: FsTarget,
+        actor: ToolExecution,
+        next: () => undefined,
+      ): Promise<{ version: FsVersion } | undefined>;
+    };
+    const intent = await dispatcher.waterfall("fs/delete-intent", target, exec, () => undefined);
+    return intent ?? (await this.takeEditIntent(target, exec));
+  }
+
+  /**
    * Record a successful mutation so the next built-in tool sees the file as
    * observed at the new version.
    *
@@ -337,5 +389,113 @@ export class EncodingSandbox {
       "FS_SANDBOX_DENIED",
       { cause: error },
     );
+  }
+
+  /**
+   * Whether this deployment's filesystem can delete a file at all.
+   *
+   * Checked before `apply_patch` is offered, so a deployment whose backend
+   * predates `deleteFile` keeps the built-in `apply_patch` (which cannot exist
+   * there either) instead of getting a tool whose delete operations throw.
+   *
+   * @returns whether `ctx.fs.deleteFile` is callable.
+   */
+  canDelete(): boolean {
+    const fs = this.ctx.fs as Partial<DeletableFileSystem>;
+    return typeof fs.deleteFile === "function";
+  }
+
+  /**
+   * Refuse when a target's current version is not the one the caller observed.
+   *
+   * The same comparison `writeFile` makes before publishing, exposed for the one
+   * caller that has to check a DIFFERENT file from the one it is about to write:
+   * a move derives its content from the source and publishes it at the
+   * destination, so the source has to be confirmed before the destination is
+   * written. Checking it only when the source is finally removed is too late —
+   * by then the destination already carries text derived from bytes that are no
+   * longer on disk.
+   *
+   * @param target - the target whose freshness is in question.
+   * @param expected - the version the caller observed.
+   * @param exec - the calling execution.
+   * @param verb - the operation name for the message ("move").
+   * @throws {FsError} `FS_STALE_VERSION` when the file moved on.
+   */
+  async assertVersion(
+    target: FsTarget,
+    expected: FsVersion,
+    exec: ToolExecution,
+    verb: string,
+  ): Promise<void> {
+    const current = await this.ctx.fs.stat(target, exec.signal);
+    if (current?.version === expected) return;
+    throw new FsError(
+      `cannot ${verb} "${target.displayPath}": file changed since it was read. ` +
+        `The content on disk is no longer the one this session saw, so re-read the ` +
+        `file to pick up the current content, then ${verb} again.`,
+      "FS_STALE_VERSION",
+    );
+  }
+
+  /**
+   * Remove a file under the same fence and guard a write takes.
+   *
+   * Three checks, in the same order a guarded write runs them: containment, the
+   * deletion gate (which refuses a file this session never read, exactly as the
+   * edit gate does), and the version the caller observed. The version check is
+   * the reason a delete cannot silently remove a file that changed after the
+   * caller's preflight: without it the removal is unconditional and the new
+   * content is lost with no way to recover it.
+   *
+   * The observation is recorded as `absent` afterwards for the same reason
+   * {@link emitAbsent} exists: the policy keys its next answer off the last thing
+   * this session knew, so a path left as `present@old-version` would refuse
+   * every later write to it.
+   *
+   * The outcome's `before` is returned rather than discarded: the removal is the
+   * only place the removed text is available, and it is what the diff card
+   * publishes. `null` means the backend declined a basis — binary, unavailable,
+   * or over the limit — which is exactly what the built-in reports too.
+   *
+   * @param target - the resolved target to remove.
+   * @param exec - the calling execution.
+   * @param policy - the per-call policy, or `undefined` on an unsandboxed backend.
+   * @param expectedVersion - the version the caller observed, or `undefined` to
+   *   fall back to the version the deletion gate reports.
+   * @returns the removed text, or `null` when the backend has no basis for it.
+   * @throws {FsError} `FS_SANDBOX_DENIED` when the policy refuses.
+   * @throws {FsError} `FS_STALE_VERSION` when the file changed since it was observed.
+   */
+  async removeFile(
+    target: FsTarget,
+    exec: ToolExecution,
+    policy: SandboxExecutionPolicy | undefined,
+    expectedVersion?: FsVersion | undefined,
+  ): Promise<{ before: string | null }> {
+    const checked = await this.checkedTarget(target, policy);
+    const fs = this.ctx.fs as Partial<DeletableFileSystem>;
+    if (typeof fs.deleteFile !== "function") {
+      throw new FsError(
+        `cannot delete "${checked.displayPath}": this deployment's filesystem does not ` +
+          `support removal`,
+        "FS_IO_ERROR",
+      );
+    }
+    const intent = await this.takeDeleteIntent(checked, exec);
+    // The caller's version wins when it has one: a preflight that just read the
+    // bytes established a fresher observation than the gate, which still holds
+    // the version of the model's own last read. Comparing the two would refuse
+    // a move the preflight legitimately matched. The gate is consulted for its
+    // REFUSAL (a file never read), not to second-guess the caller.
+    const guard = expectedVersion ?? intent?.version;
+    const outcome = await fs.deleteFile(
+      checked,
+      guard === undefined ? undefined : { version: guard },
+      exec.signal,
+      policy,
+    );
+    this.emitAbsent(checked, exec);
+    return { before: outcome?.before ?? null };
   }
 }

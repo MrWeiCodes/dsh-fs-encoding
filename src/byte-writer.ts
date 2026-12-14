@@ -100,6 +100,27 @@ async function statExisting(path: string): Promise<ExistingTarget | undefined> {
 }
 
 /**
+ * Throw the cancellation error at a publication checkpoint.
+ *
+ * The error is named `AbortError` rather than carrying a filesystem code: this
+ * module publishes bytes and knows nothing about the `dsh-fs` vocabulary, so the
+ * name is what `io.writeFile` classifies — the same division the errno failures
+ * take. Without a checkpoint inside the publisher, a cancelled write surfaces as
+ * whatever the underlying `node:fs` call happened to raise, which is
+ * indistinguishable from a real I/O failure and cannot be reported as an
+ * uncertain outcome.
+ *
+ * @param signal - the calling execution's signal, when it has one.
+ * @throws {Error} an `AbortError` once the signal has fired.
+ */
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted !== true) return;
+  const error = new Error("write aborted");
+  error.name = "AbortError";
+  throw error;
+}
+
+/**
  * Replace `path` with `bytes` atomically.
  *
  * Writes a random-suffix sibling opened with exclusive create, then renames it
@@ -116,29 +137,45 @@ async function statExisting(path: string): Promise<ExistingTarget | undefined> {
  *    Windows refuses to rename over a file another process holds open; the
  *    content still lands, just without the atomicity guarantee.
  *
+ * Points 1 and 3 are the two paths that are NOT atomic: a failure part-way
+ * through either leaves the target truncated or partially rewritten. That is why
+ * the caller keeps the versions it observed before calling here — the error
+ * alone cannot say how far the write got.
+ *
  * @param path - absolute path to replace.
  * @param bytes - the complete new content.
+ * @param signal - cancellation, checked at every point where publishing would
+ *   still be safe to abandon.
  * @throws whatever the underlying filesystem raises, after cleaning up the temp file.
  */
-export async function writeBytesAtomic(path: string, bytes: Uint8Array): Promise<void> {
+export async function writeBytesAtomic(
+  path: string,
+  bytes: Uint8Array,
+  signal?: AbortSignal | undefined,
+): Promise<void> {
+  throwIfAborted(signal);
   const existing = await statExisting(path);
 
   // A rename would break the link, so a multiply-linked file is written through.
   if (existing !== undefined && existing.nlink > 1) {
+    throwIfAborted(signal);
     await writeFile(path, bytes);
     return;
   }
 
   const dir = dirname(path);
   await mkdir(dir, { recursive: true });
+  throwIfAborted(signal);
   await sweepStaleTemps(dir);
 
   const tempPath = join(dir, `${TEMP_PREFIX}${randomUUID()}`);
+  throwIfAborted(signal);
   const handle = await open(tempPath, "wx", 0o600);
   try {
     // A Buffer is required for the byte path; a plain Uint8Array view is
     // accepted by the same call but keeping it explicit avoids an encoding
     // default ever creeping back in.
+    throwIfAborted(signal);
     await handle.writeFile(Buffer.from(bytes));
     if (existing !== undefined) await handle.chmod(existing.mode);
     await handle.sync();
@@ -150,6 +187,9 @@ export async function writeBytesAtomic(path: string, bytes: Uint8Array): Promise
 
   try {
     await handle.close();
+    // The last point where abandoning leaves the target untouched: after this
+    // rename the write has landed.
+    throwIfAborted(signal);
     await rename(tempPath, path);
     await syncDir(dir);
   } catch (error) {
@@ -159,6 +199,7 @@ export async function writeBytesAtomic(path: string, bytes: Uint8Array): Promise
       (code === "EPERM" || code === "EACCES" || code === "EBUSY")
     ) {
       try {
+        throwIfAborted(signal);
         await writeFile(path, bytes);
         return;
       } finally {

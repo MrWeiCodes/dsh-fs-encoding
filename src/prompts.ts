@@ -15,12 +15,14 @@ export const SECTION_READ = "tool:read";
 export const SECTION_WRITE = "tool:write";
 export const SECTION_EDIT = "tool:edit";
 export const SECTION_GREP = "tool:grep";
+export const SECTION_APPLY_PATCH = "tool:apply_patch";
 
 /** Order values, above the built-in tool band to avoid registration-order ties. */
 export const ORDER_READ = 130;
 export const ORDER_WRITE = 131;
 export const ORDER_EDIT = 132;
 export const ORDER_GREP = 133;
+export const ORDER_APPLY_PATCH = 134;
 
 /**
  * The `read` call that re-opens a file under an explicit encoding.
@@ -88,11 +90,28 @@ export const GREP_DESCRIPTION =
   "as unreadable bytes. Returns up to 250 matches; a larger result reports where " +
   "the complete match list was saved.";
 
+export const APPLY_PATCH_DESCRIPTION =
+  "Create, update, delete, or move text files with one patch; prefer it over multiple " +
+  "edit calls when a change spans several files or separated regions. Every file is " +
+  "read and written in its own encoding, so a GBK, UTF-16 or BOM-carrying file keeps " +
+  "its bytes' encoding. Give every hunk enough surrounding context lines to match one " +
+  "place in the current file. The whole patch is checked first (syntax, hunk matching, " +
+  "missing files) and a rejected patch changes nothing; once applying starts, " +
+  "operations run in order, stop at the first failure, and are not rolled back, so " +
+  "re-read affected files before retrying when needed.";
+
 export const GREP_SECTION_TEXT =
   "Use the grep tool — not shell grep or rg — to search file contents. It decodes " +
   "any text encoding, so a GBK or UTF-16 file is searched and shown as text. A " +
   "matched line that cannot be decoded is reported with candidate encodings; " +
   "re-read the file with one of them and search again.";
+
+export const APPLY_PATCH_SECTION_TEXT =
+  "Use apply_patch for changes across files or separated regions, and edit for a single " +
+  "targeted replacement. Both preserve the file's encoding and line endings, so a GBK, " +
+  "UTF-16 or BOM-carrying file stays byte-exact in its own encoding. Every hunk needs " +
+  "enough surrounding context to match exactly one place; the whole patch is checked " +
+  "first, so a rejected patch changes nothing.";
 
 /**
  * The read result envelope, shared by `read` and by `str_replace_editor`'s `view`.

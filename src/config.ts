@@ -75,6 +75,24 @@ export interface PluginConfig {
    * part of the tool definition — so changing this key needs the plugin reloaded.
    */
   grepTimeoutMs: number | undefined;
+  /**
+   * Whether to take over `apply_patch` when the deployment has one.
+   *
+   * The built-in `apply_patch` is UTF-8-only: it refuses a legacy file with
+   * `FS_NOT_TEXT` and strips the BOM from a UTF-8 file it edits, which is the
+   * exact damage the rest of this plugin exists to prevent. So the default is
+   * `true` — an operator who installed this plugin asked for encoding governance,
+   * and silently leaving one file-writing tool ungoverned would be the surprise.
+   *
+   * `false` keeps the built-in in place. That is the right choice only for a
+   * deployment that has decided it does not want a patch tool at all and
+   * disabled it in `tool-fs` instead — this key exists so the two decisions stay
+   * separable, not as a recommended setting.
+   *
+   * Ignored on a deployment with no `apply_patch` to take over: below DSH
+   * 0.2.2-alpha.3 the built-in does not exist, so neither does this tool.
+   */
+  applyPatch: boolean;
 }
 
 const DEFAULT_CONFIG: PluginConfig = {
@@ -84,6 +102,7 @@ const DEFAULT_CONFIG: PluginConfig = {
   excludeEncodings: [],
   maxFileBytes: 10 * 1024 * 1024,
   grepTimeoutMs: undefined,
+  applyPatch: true,
 };
 
 /** Commented YAML written on first load so the file is discoverable and editable. */
@@ -129,6 +148,14 @@ maxFileBytes: 10485760
 # tool adds can spend the default budget before the search finishes.
 # Read when the plugin registers the tool, so a change needs a plugin reload.
 # grepTimeoutMs: 120000
+
+# Take over apply_patch when the deployment provides one.
+# true (default): every file-writing tool is encoding-governed. The built-in
+#   apply_patch is UTF-8-only — it refuses a GBK file and strips the BOM from a
+#   UTF-8 file it edits.
+# false: leave the built-in apply_patch in place.
+# No effect below DSH 0.2.2-alpha.3, which has no apply_patch to take over.
+applyPatch: true
 `;
 
 /** Directory holding this plugin's shared home (config, caches). */
@@ -280,6 +307,8 @@ function envOverrides(): Partial<PluginConfig> {
   if (Number.isSafeInteger(maxBytes) && maxBytes > 0) out.maxFileBytes = maxBytes;
   const grepTimeout = parseGrepTimeout(process.env["DSH_FS_ENCODING_GREP_TIMEOUT_MS"]);
   if (grepTimeout !== undefined) out.grepTimeoutMs = grepTimeout;
+  const applyPatch = parseBool(process.env["DSH_FS_ENCODING_APPLY_PATCH"]);
+  if (applyPatch !== undefined) out.applyPatch = applyPatch;
   return out;
 }
 
@@ -331,6 +360,8 @@ export function loadConfig(): PluginConfig {
     if (Number.isSafeInteger(maxBytes) && maxBytes > 0) fromFile.maxFileBytes = maxBytes;
     const grepTimeout = parseGrepTimeout(parsed["grepTimeoutMs"]);
     if (grepTimeout !== undefined) fromFile.grepTimeoutMs = grepTimeout;
+    const applyPatch = parseBool(parsed["applyPatch"]);
+    if (applyPatch !== undefined) fromFile.applyPatch = applyPatch;
   } catch {
     // ENOENT or unreadable: keep the defaults.
     fromFile = {};

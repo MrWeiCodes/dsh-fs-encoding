@@ -27,6 +27,7 @@ DSH 自带的 `read` / `write` / `edit` / `grep` 四个文件工具**只认 UTF-
 - **绝不静默损坏**：如果目标编码表示不了新内容（比如往 GBK 文件里写 emoji），插件会**直接拒绝写入**并说明原因，文件保持原样——而不是写进去一堆 `?` 把文件毁掉。
 - **读不了会告诉你怎么办**：遇到非 UTF-8 文件时，插件会列出最可能的几种编码和各自的解码效果，AI（或你）选一个重新读即可，就像 VS Code 的「通过编码重新打开」。
 - **`grep` 也能搜非 UTF-8 文件**：命中的行显示真实内容而不是占位符；搜中文、日文时不会静默漏报。判定不出来的文件会附上候选编码，`read` 打开一次之后 `grep` 就跟着会用。
+- **`apply_patch` 同样受管**：补丁里改多个文件，每个文件都按自己的编码读写。
 - **十九种编码**：UTF-8（含 BOM）、UTF-16、UTF-32，以及 GBK、Big5、Shift-JIS、EUC-KR 和 Windows-125x 全系（西欧、中欧、西里尔、希腊、土耳其、希伯来、阿拉伯、波罗的海）。
 - **零学习成本**：`read` / `write` / `edit` / `grep` 的参数、返回格式与原版完全一致，是**直接替换**，原有提示词和工作习惯都不用改；`read` 和 `write` 各多了一个可选的 `encoding` 参数（`write` 的只用于新建文件，见下）。
 - **能建指定编码的新文件**：`write` 加一个 `encoding` 就能直接生成 GBK、Shift-JIS 等编码的文件，不用先写 UTF-8 再转码。
@@ -151,9 +152,9 @@ undo_last_edit({ file_path: "config.ini" })
 
 ## 安装
 
-> **⚠️ 冲突提示**：**任何**在同一个作用域层注册 `read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit` / `grep` 中任一名字的插件都与本插件互斥——同一层重复注册同名工具会直接报错。
+> **⚠️ 冲突提示**：**任何**在同一个作用域层注册 `read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit` / `grep` / `apply_patch` 中任一名字的插件都与本插件互斥——同一层重复注册同名工具会直接报错。
 >
-> 插件启动时若发现这些名字已被**同一层**的其他插件占用，会拒绝安装并指出**具体是哪个工具名**被占了，不会留下半残的工具集。要解决冲突，要么从 profile 移除本插件，要么关掉那个占用了名字的插件：
+> 六个主工具（`read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit`）被**同一层**的其他插件占用时，整套安装会被拒绝并指出**具体是哪个名字**被占了，已注册的工具与提示词段落全部回滚，不会留下半残的工具集。要解决冲突，要么从 profile 移除本插件，要么关掉那个占用了名字的插件：
 >
 > ```yaml
 > # 在 profile 的 cordis.patch.yml 中
@@ -163,7 +164,7 @@ undo_last_edit({ file_path: "config.ini" })
 >
 > 注意：内建 `read` / `write` / `edit` / `grep` 位于更外层的宿主／preset 层，**不构成冲突**——本插件正是要在 agent 自己的层上覆盖它们，这与原生工具的 shadow 机制一致。
 >
-> `grep` 的占用检测是**无条件**的（名字在本插件的清单里），但它的**安装**是有条件的：只有拿得到 `subprocess` 服务时才会注册。
+> `grep` 和 `apply_patch` 的**占用检测**同样是无条件的（名字在本插件的清单里），但两者的**安装**都是有条件的：`grep` 要拿得到 `subprocess` 服务，`apply_patch` 要部署本来就有补丁解析器（DSH 0.2.2-alpha.3 起）、后端能删除文件，且配置里 `applyPatch` 为 `true`。它们与其他插件撞名时**不会**让整套安装失败：只跳过这一个工具（连同它的提示词段落），内置的那个继续生效，其余工具照常安装。
 
 ### 方式一：插件市场安装（dsh-market，推荐）
 
@@ -292,8 +293,11 @@ $DSH_HOME/plugins/dsh-fs-encoding/config.yaml
 | `excludeEncodings` | 空 | 从内置清单里**去掉**几个编码 |
 | `maxFileBytes` | 10 MiB | 单个文件的读取上限 |
 | `grepTimeoutMs` | 内置 `grep` 的默认预算 | `grep` 的超时时间（毫秒） |
+| `applyPatch` | `true` | 是否接管内置 `apply_patch` |
 
 > `grepTimeoutMs` 不设置时，用的是内置 `grep` 的**默认**预算。如果部署把内置 `grep` 自己的 `timeoutMs` 改成了别的值，本插件不会自动跟随，需要在这里一并设置。
+
+> `applyPatch` 只在部署本来就有 `apply_patch` 时才有意义（DSH 0.2.2-alpha.3 起）。更早的版本没有这个工具，本插件也不会凭空加一个。
 
 ### 常见需求（直接抄）
 
@@ -343,6 +347,7 @@ excludeEncodings: [windows-1251]
 | `DSH_FS_ENCODING_SUPPORTED_ENCODINGS` | `supportedEncodings` |
 | `DSH_FS_ENCODING_MAX_FILE_BYTES` | `maxFileBytes` |
 | `DSH_FS_ENCODING_GREP_TIMEOUT_MS` | `grepTimeoutMs` |
+| `DSH_FS_ENCODING_APPLY_PATCH` | `applyPatch` |
 
 `excludeEncodings` **没有**环境变量——它是唯一只能在配置文件里写的选项。
 
@@ -382,7 +387,8 @@ excludeEncodings: [windows-1251]
 
 - **零侵入**：插件只使用 DSH 的公开接口注册工具，**不修改 DSH 原生代码**，也不替换 `ctx.fs` 文件系统本身；卸载后原生工具立即恢复，不留痕迹。
 - **原有保障全部保留**：沙箱围栏、读后写保护、版本校验、观察记录等原生行为一项不少——写入前该拦的照样拦，该问的照样问。
-- **与任何注册同名工具的插件互斥**：本插件在作用域层注册 `read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit`，而同一层重复注册同名工具会直接报错。判定依据是这些名字在**该 agent 自己的层**上是否已被占用，与对方是谁无关——发现冲突即拒绝安装并指出被占用的工具名（见上方安装说明）。宿主／preset 层的内建工具不属于冲突。
+- **与注册同名工具的插件互斥**：本插件在作用域层注册 `read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit` / `grep` / `apply_patch`，而同一层重复注册同名工具会直接报错。判定依据是这些名字在**该 agent 自己的层**上是否已被占用，与对方是谁无关。冲突的处理分两种：**六个主工具**被占用时整套安装被拒绝并指出被占用的名字（已注册的工具与提示词段落全部回滚，不会留下半残的工具集）；**`grep` 与 `apply_patch`** 被占用时只跳过这一个工具及其提示词段落，内置的那个继续生效，其余工具照常安装（见上方安装说明）。宿主／preset 层的内建工具不属于冲突。
+- **`grep` 和 `apply_patch` 不一定接管**：部署缺少它们所依赖的东西时（`grep` 要 `subprocess`，`apply_patch` 要 DSH 0.2.2-alpha.3 起的补丁解析器），插件保留内置的那个，其余工具照常工作。
 - **会话状态**：编码信息保存在内存中、按会话隔离，不写入磁盘、不污染仓库。DSH 重启后首次读取会重新识别编码。
 - **对外提供服务**：插件安装后会提供 `fsEncoding` 服务，供其他插件复用同一套编码判定（见下方[给插件开发者](#给插件开发者)）。
 

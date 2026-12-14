@@ -27,6 +27,7 @@ This plugin takes over those four tools and, while **preserving every existing b
 - **No silent corruption**: if the target encoding cannot represent the new content (an emoji in a GBK file), the plugin **refuses the write** and explains why, leaving the file untouched — instead of filling it with `?` and destroying it.
 - **It tells you what to do when it cannot read**: for a non-UTF-8 file, the plugin lists the most likely encodings with a sample decode of each, so the AI (or you) can pick one and re-read — like VS Code's "Reopen with Encoding".
 - **`grep` searches non-UTF-8 files too**: hits show their real text instead of a placeholder, and a Chinese or Japanese pattern is no longer a silent miss. A file it cannot pin down comes back with its candidate encodings, and one `read` is enough for `grep` to follow along.
+- **`apply_patch` is governed too**: a patch touching several files reads and writes each in its own encoding.
 - **Nineteen encodings**: UTF-8 (with BOM), UTF-16, UTF-32, plus GBK, Big5, Shift-JIS, EUC-KR and the full Windows-125x family (Western, Central European, Cyrillic, Greek, Turkish, Hebrew, Arabic, Baltic).
 - **Zero learning curve**: `read` / `write` / `edit` / `grep` take the same arguments and return the same shapes as the built-ins — **drop-in replacements**, so existing prompts and habits keep working; `read` and `write` each gain one optional `encoding` argument (the one on `write` applies to new files only, see below).
 - **Create files in a chosen encoding**: one `encoding` argument on `write` produces a GBK, Shift-JIS or other legacy-encoded file directly — no writing UTF-8 and converting afterwards.
@@ -151,9 +152,9 @@ This plugin takes one of two routes, depending on whether the pattern holds a no
 
 ## Installation
 
-> **⚠️ Conflict**: **any** plugin that registers `read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit` / `grep` — any one of those names — on the same scope layer is mutually exclusive with this one; registering a name twice in a layer throws.
+> **⚠️ Conflict**: **any** plugin that registers `read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit` / `grep` / `apply_patch` — any one of those names — on the same scope layer is mutually exclusive with this one; registering a name twice in a layer throws.
 >
-> If those names are already held by another plugin **on the same layer**, the install is refused with the offending tool named, rather than leaving a half-registered tool set. To resolve it, either remove this plugin from the profile or disable the plugin that holds the name:
+> When one of the **six primary tools** (`read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit`) is already held by another plugin **on the same layer**, the whole install is refused with the offending name reported: every tool and prompt section registered up to that point is rolled back, so no half-registered tool set is left behind. To resolve it, either remove this plugin from the profile or disable the plugin that holds the name:
 >
 > ```yaml
 > # in the profile's cordis.patch.yml
@@ -163,7 +164,7 @@ This plugin takes one of two routes, depending on whether the pattern holds a no
 >
 > Note: the built-in `read` / `write` / `edit` / `grep` live on an outer host/preset layer and are **not** a conflict — shadowing them on the agent's own layer is exactly what this plugin does, matching how the native tools shadow each other.
 >
-> `grep` is listed for the **occupancy** check unconditionally, but its **install** is conditional: it is registered only when a `subprocess` service is available.
+> `grep` and `apply_patch` are listed for the **occupancy** check unconditionally too, but both have a conditional **install**: `grep` needs a `subprocess` service, and `apply_patch` needs a deployment that already ships the patch parser (DSH 0.2.2-alpha.3 and later), a backend that can remove files, and `applyPatch: true` in the config. A name collision on either of them does **not** fail the whole install: only that one tool (and its prompt section) is skipped, the built-in stays in place, and the other tools install as usual.
 
 ### Option 1: install from the plugin market (dsh-market, recommended)
 
@@ -292,8 +293,11 @@ $DSH_HOME/plugins/dsh-fs-encoding/config.yaml
 | `excludeEncodings` | empty | **Remove** a few encodings from the built-in list |
 | `maxFileBytes` | 10 MiB | Read size limit for a single file |
 | `grepTimeoutMs` | built-in `grep`'s default budget | Timeout for `grep`, in milliseconds |
+| `applyPatch` | `true` | Whether to take over the built-in `apply_patch` |
 
 > With `grepTimeoutMs` unset, the budget is the built-in `grep`'s **default**. If a deployment overrides the built-in `grep`'s own `timeoutMs`, this plugin does not follow it — set this key as well.
+
+> `applyPatch` only matters where the deployment already has `apply_patch` (DSH 0.2.2-alpha.3 and later). Earlier releases have no such tool, and this plugin does not add one.
 
 ### Common needs (copy and paste)
 
@@ -343,6 +347,7 @@ Useful for a quick test or a container deployment. **An environment override alw
 | `DSH_FS_ENCODING_SUPPORTED_ENCODINGS` | `supportedEncodings` |
 | `DSH_FS_ENCODING_MAX_FILE_BYTES` | `maxFileBytes` |
 | `DSH_FS_ENCODING_GREP_TIMEOUT_MS` | `grepTimeoutMs` |
+| `DSH_FS_ENCODING_APPLY_PATCH` | `applyPatch` |
 
 `excludeEncodings` has **no** environment variable — it is the only option that lives in the config file alone.
 
@@ -382,7 +387,8 @@ Names are case- and style-insensitive: `Shift-JIS`, `shift_jis` and `SJIS` all m
 
 - **Zero-intrusion**: the plugin only uses DSH's public interfaces to register tools; it does **not** modify native DSH code and does not replace the `ctx.fs` filesystem itself. Uninstalling restores the built-in tools immediately, leaving nothing behind.
 - **Every existing guarantee is kept**: sandbox fence, read-before-write protection, version checking and observation records all behave exactly as before — anything that should be blocked or questioned still is.
-- **Mutually exclusive with any plugin registering the same tool names**: this plugin registers `read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit`, and registering a name twice in a layer throws. The test is whether any of those names is already occupied **on that agent's own layer**, regardless of who occupies it — on a collision it refuses to install and names the occupied tool (see Installation above). Built-ins on a host/preset layer are not a collision.
+- **Mutually exclusive with any plugin registering the same tool names**: this plugin registers `read` / `write` / `edit` / `insert` / `str_replace_editor` / `undo_last_edit` / `grep` / `apply_patch`, and registering a name twice in a layer throws. The test is whether any of those names is already occupied **on that agent's own layer**, regardless of who occupies it. Collisions are handled two ways: a collision on one of the **six primary tools** refuses the whole install and names the occupied tool (everything registered up to that point is rolled back, so no half-registered set is left); a collision on **`grep` or `apply_patch`** only skips that one tool and its prompt section — the built-in stays in place and the other tools install as usual (see Installation above). Built-ins on a host/preset layer are not a collision.
+- **`grep` and `apply_patch` are not always taken over**: when the deployment lacks what they need (`subprocess` for `grep`, the patch parser from DSH 0.2.2-alpha.3 onward for `apply_patch`), the built-in stays and the other tools keep working.
 - **Session state**: encoding information is kept in memory and isolated per session — never written to disk, never polluting your repository. After a DSH restart, the encoding is detected afresh on the first read.
 - **Publishes a service**: once installed, the plugin provides the `fsEncoding` service so other plugins can reuse the same decoding rules (see [For plugin authors](#for-plugin-authors) below).
 

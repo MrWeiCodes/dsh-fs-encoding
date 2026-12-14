@@ -26,6 +26,8 @@ import {
   recordOpenState,
   sessionKeyOf,
   setEncodingState,
+  DecodeError,
+  UnmappableError,
   type DecodeProvenance,
   type FileEncodingState,
 } from "./encoding-state.js";
@@ -133,6 +135,63 @@ export function mapReadError(error: unknown, displayPath: string): never {
 }
 
 /**
+ * Classify a raw host `errno` failure raised by the byte publisher.
+ *
+ * `writeBytesAtomic` publishes through `node:fs` directly, so `ENOSPC`,
+ * `EACCES`, `EROFS`, `ENOTDIR` and their kin arrive at `writeFile` as plain
+ * `Error`s with a string `code` — outside the `dsh-fs` vocabulary every other
+ * layer speaks. The built-ins classify these in their own file-operations layer
+ * (`FS_PERMISSION_DENIED` for `EACCES`/`EPERM`, `FS_NOT_FOUND` for
+ * `ENOENT`/`ENOTDIR`, `FS_NOT_REGULAR_FILE` for `EISDIR`, `FS_IO_ERROR`
+ * otherwise); `writeFile` is that layer here, and every write path funnels
+ * through it. Classifying at the funnel is what lets a caller that records
+ * per-operation failures — `apply_patch`'s commit — name the failure instead of
+ * letting an unnamed error discard the operations that already completed.
+ *
+ * An error that already speaks this vocabulary is returned untouched: an
+ * `FsError`, and the two encoding failures whose `code` is plugin vocabulary
+ * (`E_NOT_TEXT`, `E_BAD_ENCODING`), must keep their own identity.
+ *
+ * @param error - the caught value.
+ * @param displayPath - the target as the caller spelled it, for the message.
+ * @returns the classified error, or the original value when it is not an errno.
+ */
+function mapWriteError(error: unknown, displayPath: string): unknown {
+  if (
+    error instanceof FsError ||
+    error instanceof UnmappableError ||
+    error instanceof DecodeError
+  ) {
+    return error;
+  }
+  // The publisher's own cancellation checkpoint. It is classified before the
+  // errno test because an `AbortError` has no string `code`: the name is the
+  // only signal, exactly as it is in the built-ins' file-operations layer.
+  // `FS_ABORTED` is what makes a cancelled write distinguishable from a failed
+  // one — the caller has to report the former as an uncertain outcome, since the
+  // bytes may or may not have landed.
+  if (error instanceof Error && error.name === "AbortError") {
+    return new FsError(`cannot write "${displayPath}": write aborted`, "FS_ABORTED", {
+      cause: error,
+    });
+  }
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code !== "string" || code.startsWith("FS_")) return error;
+  const failure = `cannot write "${displayPath}"`;
+  if (code === "ENOENT" || code === "ENOTDIR") {
+    return new FsError(`${failure}: not found`, "FS_NOT_FOUND", { cause: error });
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return new FsError(`${failure}: permission denied`, "FS_PERMISSION_DENIED", { cause: error });
+  }
+  if (code === "EISDIR") {
+    return new FsError(`${failure}: not a regular file`, "FS_NOT_REGULAR_FILE", { cause: error });
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return new FsError(`${failure}: ${message}`, "FS_IO_ERROR", { cause: error });
+}
+
+/**
  * Read a file's bytes, decode them under the plugin's admission rules, record
  * the encoding for the coming save, and record the observation.
  *
@@ -181,6 +240,17 @@ export async function readFile(
      * a record behind either.
      */
     recordState?: boolean | undefined;
+    /**
+     * An already-resolved target to read, instead of resolving `path`.
+     *
+     * Callers that hold a target — the patch tool resolves every path in its
+     * preflight, and must read the SAME target it later writes — pass it here so
+     * the read cannot land on a different target than the one the caller checked.
+     * `path` is still used for display and for the error messages, because a
+     * resolved target's `displayPath` is the canonical one rather than what the
+     * model wrote.
+     */
+    target?: FsTarget | undefined;
   } = {},
 ): Promise<ReadOutcome> {
   const fs: FileSystem = ctx.fs;
@@ -190,10 +260,12 @@ export async function readFile(
   let info: Awaited<ReturnType<FileSystem["stat"]>>;
   let bytes: Uint8Array;
   try {
-    target = await fs.resolve(path, {
-      cwd,
-      ...(opts.signal === undefined ? {} : { signal: opts.signal }),
-    });
+    target =
+      opts.target ??
+      (await fs.resolve(path, {
+        cwd,
+        ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+      }));
     info = await fs.stat(target, opts.signal);
     if (info === undefined) {
       // Report the absence to the observation gate before failing, exactly as the
@@ -338,6 +410,49 @@ export interface WriteRequest {
    *   immediately re-convert what the undo just restored.
    */
   restoreState?: FileEncodingState | undefined;
+  /**
+   * The encoding state a file being CREATED inherits from the content's source.
+   *
+   * This is what makes a move encoding-preserving. A move publishes the source's
+   * text at a new path and removes the source, so the destination must be written
+   * in the source's encoding, with its BOM and its line endings — writing it as a
+   * brand-new file would encode the text as UTF-8/LF and destroy the bytes of the
+   * source it is replacing.
+   *
+   * Distinct from {@link restoreState} in two ways, both of which matter here:
+   * migration still applies (a move IS a save, so `normalizeToUtf8` may retire a
+   * legacy encoding), and no undo point is recorded (undoing the destination
+   * alone cannot restore the removed source, and would leave a file that never
+   * existed).
+   *
+   * Deliberately outranks the session's own record for the target. A move that
+   * OVERWRITES a destination this session has read does have a record for it,
+   * and that record describes the bytes being replaced rather than the content
+   * taking their place: honouring it would re-encode the source's text under the
+   * destination's encoding — silently transcoding a legacy source, or failing
+   * the move outright when the source holds a character the destination's page
+   * cannot represent. The contract above is about the content, so the content's
+   * source wins. `restoreState` still outranks this one, being an explicit undo.
+   */
+  inheritState?: FileEncodingState | undefined;
+  /**
+   * A version guard the CALLER already established, instead of asking the gate.
+   *
+   * `apply_patch` preflights every operation before writing anything: it stats
+   * each target, reads it, and matches every hunk. By the time it commits, the
+   * freshness it needs to enforce is the version it saw in that same preflight —
+   * asking `fs/edit-intent` again would ask a gate that a preflight read
+   * deliberately did not satisfy, so the commit would fail `FS_NOT_OBSERVED` on a
+   * file the patch had just proved it could write.
+   *
+   * This does NOT weaken the guard: the caller must have established the version
+   * from a read in the same call, and {@link writeFile} still compares it against
+   * the current one and refuses `FS_STALE_VERSION` on a mismatch. What it skips
+   * is only the second gate consultation, not the check itself.
+   *
+   * Ignored in `"edit"` mode, whose guard is defined by the gate.
+   */
+  expectedVersion?: FsVersion | undefined;
 }
 
 /** What a governed write produced. */
@@ -407,6 +522,10 @@ export async function writeFile(
         guardKind = "versionOnly";
         guardVersion = intent.version;
       }
+    } else if (req.expectedVersion !== undefined) {
+      // The caller established freshness itself; see `WriteRequest.expectedVersion`.
+      guardKind = "replaceIfVersion";
+      guardVersion = req.expectedVersion;
     } else {
       const intent = await sandbox.takeWriteIntent(checked, exec);
       if (intent?.kind === "replaceIfVersion") {
@@ -515,7 +634,23 @@ export async function writeFile(
     // whether it applies, and it only does so when there is no recorded state —
     // i.e. the file is being created. An existing file's encoding wins, which the
     // calling tool has already enforced by refusing the argument outright.
-    const state = req.restoreState ?? getEncodingState(sessionKey, key);
+    //
+    // The two sources are kept apart because they mean different things about the
+    // TARGET. A recorded state describes a file that exists (or existed) in this
+    // session; `inheritState` describes content being published from another
+    // file. Both answer "which encoding", but only the former answers "was there
+    // a previous version here" — which is what step 7 needs, and what the undo
+    // record must not get wrong: undoing a creation would revert the new file to
+    // text it never held, leaving a file that never existed.
+    //
+    // `inheritState` therefore wins for the ENCODING, while `recorded` keeps
+    // describing the previous version. A move onto a destination this session has
+    // read is exactly the case where the two differ: the record belongs to the
+    // bytes being replaced, and encoding the source's text from it silently
+    // transcodes the source (or fails the move on a character the destination's
+    // page cannot hold). `restoreState` outranks both, being an explicit undo.
+    const recorded = req.restoreState ?? getEncodingState(sessionKey, key);
+    const state = req.restoreState ?? req.inheritState ?? recorded;
 
     // A file that EXISTS but has no recorded encoding must not be written. The
     // record is bounded (see `MAX_SESSIONS` / `MAX_FILES_PER_SESSION`), so it can
@@ -576,7 +711,7 @@ export async function writeFile(
     });
 
     // 4) Publish.
-    await writeBytesAtomic(ctx.fs.processPath(checked), encoded.bytes);
+    await writeBytesAtomic(ctx.fs.processPath(checked), encoded.bytes, exec.signal);
 
     // 5) Observe.
     const after = await ctx.fs.stat(checked, exec.signal).catch(() => undefined);
@@ -665,16 +800,15 @@ export async function writeFile(
       // This write consumed the history: undoing an undo is a redo, which the
       // tool does not offer.
       clearUndoFor(sessionKey, key);
-    } else if (req.previousText !== undefined && state !== undefined) {
+    } else if (req.previousText !== undefined && recorded !== undefined) {
       recordUndo(sessionKey, key, {
         previousText: toLF(req.previousText),
         nextText: toLF(content),
         // The state as it was BEFORE this write. `state` is exactly that: the
         // record this call read to encode with, which `restoreState` may have
         // overridden for an undo (handled above). A created file has no prior
-        // state and is not undoable, which the `state !== undefined` guard
-        // enforces.
-        previousState: state,
+        // state and is not undoable, which the `recorded` guard enforces.
+        previousState: recorded,
         // The version this write produced, which the undo compares against the
         // file's version before reverting. Without it a change the text cannot
         // show — converted line endings, an added or removed BOM, a re-encoded
@@ -691,6 +825,6 @@ export async function writeFile(
 
     return { version: after?.version, bytes: encoded.bytes };
   } catch (error) {
-    throw sandbox.mapError(error, policy);
+    throw sandbox.mapError(mapWriteError(error, target.displayPath), policy);
   }
 }

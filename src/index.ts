@@ -50,17 +50,21 @@
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { FileSystem } from "@deepseek-ai/dsh-fs";
-import { ensureDefaultConfig } from "./config.js";
+import { ensureDefaultConfig, loadConfig } from "./config.js";
 import { clearSession } from "./encoding-state.js";
 import { clearSessionUndo } from "./undo-state.js";
+import { loadPatchKit } from "./patch-kit.js";
 import {
+  APPLY_PATCH_SECTION_TEXT,
   editSectionText,
   GREP_SECTION_TEXT,
+  ORDER_APPLY_PATCH,
   ORDER_EDIT,
   ORDER_GREP,
   ORDER_READ,
   ORDER_WRITE,
   readSectionText,
+  SECTION_APPLY_PATCH,
   SECTION_EDIT,
   SECTION_GREP,
   SECTION_READ,
@@ -74,6 +78,7 @@ import {
   isFsEncodingService,
   provideFsEncoding,
 } from "./service.js";
+import { buildApplyPatchTool } from "./tool-apply-patch.js";
 import { buildEditTool } from "./tool-edit.js";
 import { buildGrepTool, subprocessOf } from "./tool-grep.js";
 import { buildInsertTool } from "./tool-insert.js";
@@ -103,11 +108,13 @@ export const inject = ["tools", "systemPrompt", "fs"];
  * `str_replace_editor` is only mounted by the headless / SDK / ACP profiles, not
  * by `dsh-base`, so in a web profile it is a new name too.
  *
- * `grep` is the conditional one: it shadows the built-in `grep` only when the
- * deployment has a `subprocess` seam to run ripgrep through (see
- * {@link installAgentTools}). It is listed here regardless, because this array
- * answers "which names could this plugin occupy", and the conflict check is
- * about the layer rather than about what happens to be mounted.
+ * `grep` and `apply_patch` are the conditional ones: each shadows its built-in
+ * only when the deployment can support the replacement — a `subprocess` seam for
+ * `grep`, and both a patch parser and a filesystem that can remove files for
+ * `apply_patch` (see {@link installAgentTools}). Both are listed here
+ * regardless, because this array answers "which names could this plugin occupy",
+ * and the conflict check is about the layer rather than about what happens to be
+ * mounted.
  */
 const OWNED_TOOLS = [
   "read",
@@ -117,6 +124,7 @@ const OWNED_TOOLS = [
   "str_replace_editor",
   "undo_last_edit",
   "grep",
+  "apply_patch",
 ] as const;
 
 /**
@@ -330,10 +338,125 @@ function installAgentTools(rootCtx: Context, agent: Agent): void {
     // trade this tool's availability for the other six tools working at all.
     void installGrepTool(rootCtx, agent, disposers);
 
+    // `apply_patch` is conditional for the same reason, and on an older line it
+    // has no built-in counterpart at all: DSH below 0.2.2-alpha.3 ships neither
+    // the tool nor the patch parser. There the install is a no-op, which is the
+    // correct answer — there is nothing to take over.
+    void installApplyPatchTool(rootCtx, agent, sandbox, disposers);
+
     return () => {
       for (const dispose of disposers) dispose();
     };
   });
+}
+
+/**
+ * Install the encoding-aware `apply_patch`, when this deployment has one.
+ *
+ * Three conditions, and all three are about the DEPLOYMENT rather than about
+ * this plugin's configuration:
+ *
+ * - the patch parser must import (DSH 0.2.2-alpha.3 and later),
+ * - the filesystem must be able to remove a file (the same release),
+ * - and the operator must not have turned this tool off.
+ *
+ * Any of them failing leaves the built-in `apply_patch` in place — which, on a
+ * deployment that has no built-in either, means no `apply_patch` at all. That is
+ * the correct outcome: this tool exists to make an EXISTING patch tool
+ * encoding-aware, not to add one.
+ *
+ * Async for the same reason as {@link installGrepTool}: the parser is imported
+ * on demand and must not delay the other tools. The disposal guard covers an
+ * agent disposed while that import is in flight.
+ *
+ * @param rootCtx - the host-plane plugin context.
+ * @param agent - the agent whose layer the tool is registered on.
+ * @param sandbox - the fence and `fs/*` event gate.
+ * @param disposers - the install's shared disposal list.
+ */
+async function installApplyPatchTool(
+  rootCtx: Context,
+  agent: Agent,
+  sandbox: EncodingSandbox,
+  disposers: Array<() => void>,
+): Promise<void> {
+  let disposed = false;
+  const guard = (): void => {
+    disposed = true;
+  };
+  disposers.push(guard);
+
+  if (!loadConfig().applyPatch) {
+    rootCtx.logger.debug(
+      "dsh-fs-encoding: applyPatch is off in this plugin's config, so `apply_patch` " +
+        "stays the built-in's. The other tools are unaffected.",
+    );
+    return;
+  }
+
+  if (!sandbox.canDelete()) {
+    rootCtx.logger.debug(
+      "dsh-fs-encoding: this deployment's filesystem cannot remove files, so " +
+        "`apply_patch` stays the built-in's (which this release does not ship). " +
+        "The other tools are unaffected.",
+    );
+    return;
+  }
+
+  const kit = await loadPatchKit((reason) => {
+    rootCtx.logger.debug(
+      `dsh-fs-encoding: ${reason}, so the encoding-aware \`apply_patch\` is not ` +
+        `installed. This release has no built-in \`apply_patch\` either, so the ` +
+        `tool is simply absent. The other tools are unaffected.`,
+    );
+  });
+  if (kit === undefined) return;
+  if (disposed) return;
+
+  const tool = buildApplyPatchTool(rootCtx, sandbox, kit);
+  // The tool and its section are two registrations, so they are rolled back
+  // together: parked in one local list, a collision on the SECTION would strand
+  // this plugin's `apply_patch` shadowing the built-in while the section beside
+  // it still taught the UTF-8-only contract.
+  const registered: Array<() => void> = [];
+  try {
+    registered.push(agent.ctx.tools.register(tool));
+    registered.push(
+      agent.ctx.systemPrompt.section({
+        name: SECTION_APPLY_PATCH,
+        order: ORDER_APPLY_PATCH,
+        text: () => APPLY_PATCH_SECTION_TEXT,
+      }),
+    );
+    if (disposed) {
+      for (const dispose of registered) dispose();
+      return;
+    }
+    disposers.push(...registered);
+  } catch (error) {
+    for (const dispose of registered) {
+      try {
+        dispose();
+      } catch {
+        // A disposer that throws must not mask the original failure.
+      }
+    }
+    // A collision on `apply_patch` is survivable in a way the six primary tools
+    // are not: the built-in keeps working, and only this one tool stays
+    // UTF-8-only. Reported rather than swallowed, because a silent fallback here
+    // is exactly the state the operator needs to know about.
+    if (isDuplicateRegistration(error)) {
+      rootCtx.logger.error(
+        conflictMessage(duplicateToolName(error), duplicateSectionName(error)),
+      );
+      return;
+    }
+    rootCtx.logger.warn(
+      `dsh-fs-encoding: could not install the encoding-aware \`apply_patch\`: ${
+        error instanceof Error ? error.message : String(error)
+      }. The built-in's \`apply_patch\` remains in place.`,
+    );
+  }
 }
 
 /**
