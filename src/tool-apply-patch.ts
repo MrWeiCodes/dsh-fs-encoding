@@ -416,11 +416,19 @@ async function executePatch(
       const one = await planOne(ctx, sandbox, kit, exec, cwd, operation, record, simulated);
       planned.push(one.planned);
     } catch (error) {
-      if (!(error instanceof FsError)) throw error;
+      // The same two families the commit records: filesystem refusals and the
+      // plugin's own encoding failures. The encoding pair is not an `FsError`,
+      // and letting it escape here reported it as a bare error — which, for a
+      // patch with several operations, cannot say whether anything was written.
+      // Preflight is atomic, so the answer is always "nothing", and a refusal is
+      // what states that; a bare error leaves the model guessing between "the
+      // whole patch was rejected" and "it stopped part-way with earlier
+      // operations already on disk".
+      if (!isRecordedFailure(error)) throw error;
       refusals.push({
         operation: record,
         failure: {
-          code: error.code,
+          code: error instanceof FsError ? error.code : codeOfEncodingFailure(error),
           message: error.message,
           ...(hunkLineOf(error) === undefined ? {} : { hunkLine: hunkLineOf(error)! }),
         },
@@ -512,7 +520,7 @@ function staleVersionRefusal(verb: string, displayPath: string): FsError {
  * it from the message keeps this plugin's error path identical without threading
  * a second return channel through every caller.
  */
-function hunkLineOf(error: FsError): number | undefined {
+function hunkLineOf(error: Error): number | undefined {
   const match = /hunk at patch line (\d+)/.exec(error.message);
   return match === null ? undefined : Number(match[1]);
 }

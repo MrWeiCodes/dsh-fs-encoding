@@ -341,6 +341,36 @@ describeWithKit("apply_patch: the two phases", () => {
     ).rejects.toThrow(/not found/);
   });
 
+  it("reports an undecodable file as a refusal, not as a bare error", async () => {
+    // The encoding failures are not `FsError`s, and the preflight catch used to
+    // rethrow anything that was not one. For a single operation that is only a
+    // wording difference; for a patch with several it is the difference between
+    // "nothing was written" and "something was, and the error does not say
+    // which". Preflight is atomic, so the refusal is the truthful answer, and it
+    // is the same shape the commit produces for the same error.
+    await writeFile(join(dir, "a.txt"), utf8("one\n"));
+    await readFirst("a.txt", "utf8");
+    // Never read, so its encoding is unknown and admission refuses it.
+    await writeFile(join(dir, "gbk.txt"), gbkBytes("中文内容\n"));
+
+    await expect(
+      tool.execute(
+        {
+          input: patch(
+            ...update("a.txt", "one", "ONE"),
+            ...update("gbk.txt", "中文内容", "替换"),
+          ),
+        },
+        exec,
+      ),
+    ).rejects.toThrow(/rejected before any change/i);
+
+    // The first operation must NOT have landed: the whole point of reporting a
+    // refusal rather than a bare error is that this is what it means.
+    expect((await readFile(join(dir, "a.txt"))).toString("utf8")).toBe("one\n");
+    expect(iconv.decode(await readFile(join(dir, "gbk.txt")), "gbk")).toBe("中文内容\n");
+  });
+
   it("reports a syntax error without touching anything", async () => {
     await writeFile(join(dir, "a.txt"), utf8("one\n"));
 
