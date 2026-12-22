@@ -15,6 +15,10 @@
  * no-op or the emit would throw.
  */
 
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import iconv from "iconv-lite";
 import { describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { emitAgentEvent } from "@deepseek-ai/dsh-agent";
@@ -103,13 +107,13 @@ function emitScopedLifecycle(root: Context, eventName: LifecycleEvent, agent: ob
 }
 
 /** Build a context wired like a real deployment. */
-function makeHost(): Context {
+function makeHost(cwd = process.cwd()): Context {
   const root = new Context();
   root.provide("sandboxPolicy", {
     defaultMode: "workspace-write",
-    resolve: () => ({ mode: "workspace-write", workspaceRoot: process.cwd() }),
+    resolve: () => ({ mode: "workspace-write", workspaceRoot: cwd }),
   });
-  new SandboxedFileSystem(root, { cwd: process.cwd(), diffBasisMaxBytes: 1024 * 1024 });
+  new SandboxedFileSystem(root, { cwd, diffBasisMaxBytes: 1024 * 1024 });
   // SystemPrompt must be mounted BEFORE ToolRuntime: the latter's constructor
   // reads `ctx.systemPrompt` to wire tool schemas into the prompt. The rest
   // entry is where tools not named in the order list are inserted.
@@ -814,5 +818,57 @@ describe("tool schemas", () => {
       "workspace-write",
       "danger-full-access",
     ]);
+  });
+});
+
+describe("plugin reload", () => {
+  it("reclaims the agent's registrations on unload and reinstalls them for a live agent", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "fs-encoding-reload-"));
+    try {
+      await writeFile(join(cwd, "gbk.txt"), iconv.encode("第一行\n第二行\n", "gbk"));
+      const root = makeHost(cwd);
+      const h = makeAgent(root, "live-agent");
+      Object.assign(h.agent, {
+        session: { id: "live-session", header: { cwd } },
+      });
+      // The registry the deployment has: this agent existed before the plugin
+      // was mounted, so its `agent/created` event is already in the past.
+      root.provide("agents", { list: () => [h.agent] } as never);
+
+      const plugin = { name, inject, apply };
+      let fiber = root.plugin(plugin);
+      await fiber;
+
+      expect(h.registeredNames().sort()).toEqual(REGISTERED_TOOL_NAMES);
+
+      // Unloading must take the per-agent registrations with it; they are
+      // owned by the agent's fiber and would otherwise survive this plugin.
+      await fiber.dispose();
+      expect(h.registeredNames()).toHaveLength(0);
+
+      // Reloading is the same plugin object mounted again. No lifecycle event
+      // is emitted for the already-running agent.
+      fiber = root.plugin(plugin);
+      await fiber;
+      expect(h.registeredNames().sort()).toEqual(REGISTERED_TOOL_NAMES);
+
+      // The reinstalled tool has to work against the NEW mount. The previous
+      // mount's context is inactive, so a closure that still points at it
+      // would fail here instead of reading the file.
+      const result = await h.agent.ctx.tools.execute({
+        callId: "reload-read" as never,
+        name: "read",
+        arguments: { file_path: "gbk.txt", encoding: "gbk" },
+        agent: h.agent as never,
+        signal: new AbortController().signal,
+      });
+      expect(result.isError).toBe(false);
+      expect(JSON.stringify(result.value)).toContain("第一行");
+
+      expect(() => emitLifecycle(root, "agent/created", h.agent)).not.toThrow();
+      expect(h.registeredNames().sort()).toEqual(REGISTERED_TOOL_NAMES);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

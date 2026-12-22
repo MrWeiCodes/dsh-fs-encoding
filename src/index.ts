@@ -232,6 +232,8 @@ function onAgentEvent(
   });
 }
 
+type AgentToolsDisposer = () => void | Promise<void>;
+
 /**
  * One per-agent registration bundle, disposed with the agent.
  *
@@ -246,9 +248,13 @@ function onAgentEvent(
  * scope-blind read (`ctx.tools.get(name)`) answers for the GLOBAL layer, which
  * this plugin is designed to shadow, so it would report the built-ins as a
  * conflict and refuse an install that the registry would have accepted.
+ *
+ * @returns the disposer for the registrations made on the agent's scope. They
+ *   belong to the agent's fiber, so the plugin retains and calls this itself
+ *   when the plugin unloads.
  */
-function installAgentTools(rootCtx: Context, agent: Agent): void {
-  agent.ctx.effect(() => {
+function installAgentTools(rootCtx: Context, agent: Agent): AgentToolsDisposer {
+  return agent.ctx.effect(() => {
     // `fs` is host-plane: read it off the plugin's own context (covered by
     // `inject`) rather than the agent's scoped one, whose fiber chain does not
     // declare it. Session cwd still reaches each call via `resolveWorkspace`,
@@ -612,7 +618,12 @@ export function apply(rootCtx: Context): void {
     }
   }
 
-  const installed = new WeakSet<Agent>();
+  // Each entry holds the disposer for the effects this plugin registered on
+  // that agent's own fiber. A set would answer "has this agent been installed?"
+  // but cannot release those effects when this plugin unloads: Cordis ties
+  // them to the agent's fiber, not to the plugin's. The disposer is also what
+  // lets a reload replace a still-running session's tools.
+  const installed = new Map<Agent, AgentToolsDisposer>();
 
   /**
    * Install this agent's tool set exactly once, from whichever lifecycle event
@@ -632,8 +643,7 @@ export function apply(rootCtx: Context): void {
   const installOnce = (agent: Agent): void => {
     if (installed.has(agent)) return;
     try {
-      installAgentTools(rootCtx, agent);
-      installed.add(agent);
+      installed.set(agent, installAgentTools(rootCtx, agent));
     } catch (error) {
       rootCtx.logger.warn(
         `dsh-fs-encoding: failed to install tools for agent ${agent.id}: ${
@@ -651,6 +661,24 @@ export function apply(rootCtx: Context): void {
   onAgentEvent(rootCtx, "agent/created", installOnce);
   onAgentEvent(rootCtx, "agent/session-start", installOnce);
 
+  // Effects on an agent's scope outlive this plugin's fiber, so unloading the
+  // plugin has to release them explicitly. Waiting for every disposer keeps a
+  // reload from racing the old registrations for the same names. Clearing the
+  // map first makes a re-entrant cleanup, or an `agent/disposed` delivered
+  // during teardown, find nothing left to release.
+  rootCtx.effect(
+    () => async () => {
+      const disposers = [...installed.values()];
+      installed.clear();
+      await Promise.all(
+        disposers.map(async (dispose) => {
+          await dispose();
+        }),
+      );
+    },
+    "dsh-fs-encoding: agent tools",
+  );
+
   // Release the per-session records a finished session owned. Without this a
   // long-lived process keeps one bucket per session that ever ran; the bounds in
   // `encoding-state` and `undo-state` are the backstop, this is the precise
@@ -659,7 +687,28 @@ export function apply(rootCtx: Context): void {
   rootCtx.on("agent/disposed", ({ agent }) => {
     clearSession(agent.id);
     clearSessionUndo(agent.id);
+    const dispose = installed.get(agent);
+    if (dispose === undefined) return;
+    installed.delete(agent);
+    // The effect also lives on the agent's own fiber, which is being disposed
+    // at the same time; its disposer is idempotent. Dropping the entry is what
+    // keeps a long-lived plugin from retaining every finished agent.
+    void Promise.resolve()
+      .then(() => dispose())
+      .catch((error: unknown) => {
+        rootCtx.logger.warn(
+          `dsh-fs-encoding: failed to release tools for agent ${agent.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      });
   });
+
+  // Agents that were already live before this mount receive no lifecycle
+  // event for it: `agent/created` fired before the subscription existed. They
+  // are the sessions a plugin reload must not strand, so install for every
+  // live agent here; the map makes later event deliveries a no-op.
+  for (const agent of rootCtx.get("agents")?.list() ?? []) installOnce(agent);
 }
 
 export {
