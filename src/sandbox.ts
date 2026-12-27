@@ -36,7 +36,7 @@ export interface FsEscalationArgs {
 
 /** The policy resolver shape published by `@deepseek-ai/dsh-sandbox-policy`. */
 interface SandboxPolicyLike {
-  resolve(request?: { session?: unknown }): SandboxExecutionPolicy;
+  resolve(request?: { session?: unknown; parent?: symbol }): SandboxExecutionPolicy;
 }
 
 /**
@@ -178,9 +178,15 @@ export class EncodingSandbox {
     exec: ToolExecution,
   ): Promise<SandboxExecutionPolicy | undefined> {
     validateEscalationArgs(args.sandbox_permissions, args.justification);
-    const standing = this.policy?.resolve(
-      exec.agent === undefined ? {} : { session: exec.agent.session },
-    );
+    const request: { session?: unknown; parent?: symbol } = {};
+    if (exec.agent !== undefined) request.session = exec.agent.session;
+    // Newer DSH nests a call inside an enclosing execution and forwards that
+    // execution's token as `parent` (an object here, a bare symbol in the
+    // compiled-against ToolExecution). Passing it lets the policy service
+    // inherit an approved parent escalation; older resolvers ignore the field.
+    const parent = (exec.parent as unknown as { token?: unknown } | undefined)?.token;
+    if (typeof parent === "symbol") request.parent = parent;
+    const standing = this.policy?.resolve(request);
 
     if (args.sandbox_permissions === undefined || args.justification === undefined) {
       return standing;
