@@ -52,6 +52,16 @@ describe("writeBytesAtomic", () => {
     expect(await readFile(p, "utf-8")).toBe("y");
   });
 
+  it("gives a new file the POSIX text default, filtered by the umask", async () => {
+    const p = join(dir, "fresh.txt");
+    await writeBytesAtomic(p, bytes("hello"));
+    // Windows does not carry POSIX permission bits; only assert on POSIX.
+    if (process.platform !== "win32") {
+      const after = await stat(p);
+      expect(after.mode & 0o777).toBe(0o644 & ~process.umask());
+    }
+  });
+
   it("leaves no temp file behind on success", async () => {
     const p = join(dir, "clean.txt");
     await writeBytesAtomic(p, bytes("payload"));

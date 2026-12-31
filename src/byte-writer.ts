@@ -16,10 +16,17 @@
 
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-/** Temp-file prefix; the UUID suffix makes it recognizable and collision-free. */
+/** Temp staging-directory prefix; the UUID suffix makes it recognizable and collision-free. */
 const TEMP_PREFIX = ".tmp-";
+
+/** Permission bits a new text file requests on POSIX; the process umask still applies. */
+const NEW_FILE_MODE = 0o644;
+
+/** The temp file stays owner-only while bytes are written into it. */
+const TEMP_MODE = 0o600;
 
 /** Matches exactly the temp names this module creates, so sweeping cannot delete a user file. */
 const TEMP_UUID_RE = /^\.tmp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -35,11 +42,13 @@ function errCode(error: unknown): string | undefined {
 }
 
 /**
- * Remove temp files this module left behind in an earlier crashed run.
+ * Remove temp entries this module left behind in an earlier crashed run.
  *
  * Only names matching {@link TEMP_UUID_RE} are candidates, and only when they
  * are older than an hour, so a concurrent write in another process is never
- * disturbed. Failures are swallowed: sweeping is hygiene, not correctness.
+ * disturbed. A staging directory is removed with its contents; a temp file
+ * matching the same pattern is removed on its own. Failures are swallowed:
+ * sweeping is hygiene, not correctness.
  */
 async function sweepStaleTemps(dir: string): Promise<void> {
   if (sweptDirs.has(dir)) return;
@@ -48,11 +57,13 @@ async function sweepStaleTemps(dir: string): Promise<void> {
     const entries = await readdir(dir, { withFileTypes: true });
     const now = Date.now();
     for (const entry of entries) {
-      if (!entry.isFile() || !TEMP_UUID_RE.test(entry.name)) continue;
-      const tempPath = join(dir, entry.name);
+      if (!TEMP_UUID_RE.test(entry.name)) continue;
+      if (!entry.isFile() && !entry.isDirectory()) continue;
+      const candidate = join(dir, entry.name);
       try {
-        const info = await stat(tempPath);
-        if (now - info.mtimeMs > STALE_TEMP_MS) await rm(tempPath, { force: true });
+        const info = await stat(candidate);
+        if (now - info.mtimeMs <= STALE_TEMP_MS) continue;
+        await rm(candidate, { recursive: true, force: true });
       } catch {
         // Raced with another sweeper or a permission hiccup — not fatal.
       }
@@ -123,16 +134,21 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
 /**
  * Replace `path` with `bytes` atomically.
  *
- * Writes a random-suffix sibling opened with exclusive create, then renames it
- * over the target, so a reader observes either the complete old content or the
- * complete new content — never a partial write. Three details are load-bearing
- * and are each a bug that was already paid for once in the harness's own
- * implementation:
+ * Writes an exclusively created temp file inside a random-suffix staging
+ * directory, then renames it over the target, so a reader observes either the
+ * complete old content or the complete new content — never a partial write.
+ * Three details are load-bearing and are each a bug that was already paid for
+ * once in the harness's own implementation:
  *
  * 1. **Hard links are written in place.** `rename` would give the target a new
  *    inode and silently detach every other name pointing at the old one.
- * 2. **Permission bits are carried over** by `chmod`-ing the temp file before
- *    the rename, so a private file does not become world-readable.
+ * 2. **Permission bits are carried over** by `chmod`-ing the temp file's fd
+ *    before the rename, so a private file does not become world-readable. A new
+ *    file instead requests `0644` on POSIX, filtered by the process umask,
+ *    matching the harness's default for a new text file through
+ *    `ctx.fs.writeText`. The temp file stays owner-only inside a private
+ *    staging directory until it is chmod-ed to that final mode, so bytes an
+ *    abandoned write never publishes stay unreadable to other local users.
  * 3. **Windows `EPERM`/`EACCES`/`EBUSY` falls back to an in-place write.**
  *    Windows refuses to rename over a file another process holds open; the
  *    content still lands, just without the atomicity guarantee.
@@ -146,7 +162,7 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
  * @param bytes - the complete new content.
  * @param signal - cancellation, checked at every point where publishing would
  *   still be safe to abandon.
- * @throws whatever the underlying filesystem raises, after cleaning up the temp file.
+ * @throws whatever the underlying filesystem raises, after cleaning up the staging directory.
  */
 export async function writeBytesAtomic(
   path: string,
@@ -168,20 +184,41 @@ export async function writeBytesAtomic(
   throwIfAborted(signal);
   await sweepStaleTemps(dir);
 
-  const tempPath = join(dir, `${TEMP_PREFIX}${randomUUID()}`);
+  const stagingDir = join(dir, `${TEMP_PREFIX}${randomUUID()}`);
+  const tempPath = join(stagingDir, "payload");
   throwIfAborted(signal);
-  const handle = await open(tempPath, "wx", 0o600);
+  // A new text file takes the harness's default: 0644 on POSIX, filtered by
+  // the umask. A replacement keeps the target's bits, and Windows has no POSIX
+  // mode to match, so the temp file opens owner-only inside a private staging
+  // directory and is chmod-ed on its fd before the rename publishes it.
+  const newText = existing === undefined && process.platform !== "win32";
+  const finalMode = existing?.mode;
+  let handle: FileHandle | undefined;
+  let stagingCreated = false;
   try {
+    await mkdir(stagingDir, { mode: 0o700 });
+    stagingCreated = true;
+    handle = await open(tempPath, "wx", newText ? NEW_FILE_MODE : TEMP_MODE);
+    // The umask filters the mode at open only, so the granted bits are read
+    // back before the temp file is narrowed for the write; publication
+    // restores them with `chmod`, which the umask does not filter.
+    const grantedMode = newText ? (await handle.stat()).mode & NEW_FILE_MODE : finalMode;
+    if (newText) await handle.chmod(TEMP_MODE);
     // A Buffer is required for the byte path; a plain Uint8Array view is
     // accepted by the same call but keeping it explicit avoids an encoding
     // default ever creeping back in.
     throwIfAborted(signal);
     await handle.writeFile(Buffer.from(bytes));
-    if (existing !== undefined) await handle.chmod(existing.mode);
+    // The fd is chmod-ed rather than the published path, so a concurrent writer
+    // that renames its own inode onto the target between our rename and chmod
+    // cannot have its permissions overwritten. It runs before sync() so the
+    // mode change is durable before the rename publishes the inode.
+    if (grantedMode !== undefined) await handle.chmod(grantedMode);
     await handle.sync();
   } catch (error) {
-    await handle.close().catch(() => undefined);
-    await rm(tempPath, { force: true }).catch(() => undefined);
+    if (handle !== undefined) await handle.close().catch(() => undefined);
+    if (stagingCreated)
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
 
@@ -203,11 +240,13 @@ export async function writeBytesAtomic(
         await writeFile(path, bytes);
         return;
       } finally {
-        await rm(tempPath, { force: true }).catch(() => undefined);
+        await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
       }
     }
-    await rm(tempPath, { force: true }).catch(() => undefined);
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
